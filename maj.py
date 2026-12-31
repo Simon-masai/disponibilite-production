@@ -31,20 +31,31 @@ FILIERE = {
     "HYDRO_WATER_RESERVOIR": "hydraulique", "HYDRO_PUMPED_STORAGE": "hydraulique",
     "WIND_ONSHORE": "eolien", "WIND_OFFSHORE": "eolien",
     "FOSSIL_GAS": "gaz", "FOSSIL_OIL": "fioul", "FOSSIL_HARD_COAL": "charbon",
-    "BIOMASS": "biomasse", "WASTE": "biomasse",
+    "BIOMASS": "biomasse", "WASTE": "biomasse", "MARINE": "hydraulique",
+    "ENERGY_STORAGE": "stockage", "OTHER": "stockage",
 }
+# Anciens noms ou unités fermées encore présents dans les listes RTE.
+IGNORES = {"AMFARD14", "AMFARD15", "PROVENCE 5"}
 # Pour ces types, la capacité ni produite ni en panne dépend de la météo.
-METEO = {"SOLAR", "WIND_ONSHORE", "WIND_OFFSHORE", "HYDRO_RUN_OF_RIVER_AND_POUNDAGE"}
+METEO = {"SOLAR", "WIND_ONSHORE", "WIND_OFFSHORE", "HYDRO_RUN_OF_RIVER_AND_POUNDAGE", "MARINE"}
 
-# Valeurs de secours (MW) si l'API des capacités installées ne répond pas.
-# Totaux relevés sur la page RTE le 31/12/2026 ; répartition hydraulique approximative.
+# Capacités nationales : registre national des installations, publié chaque trimestre
+# par ODRÉ (open data de RTE). Métropole hors Corse, installations en service.
+REGISTRE = os.environ.get(
+    "REGISTRE_URL",
+    "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/"
+    "registre-national-installation-production-stockage-electricite-agrege")
+REGIONS = ("11", "24", "27", "28", "32", "44", "52", "53", "75", "76", "84", "93")
+
+# Valeurs de secours (MW) si le registre ne répond pas : registre au 30/09/2026.
 SECOURS = {
-    "nucleaire": {"NUCLEAR": 63000}, "solaire": {"SOLAR": 33100},
-    "hydraulique": {"HYDRO_RUN_OF_RIVER_AND_POUNDAGE": 10900,
-                    "HYDRO_WATER_RESERVOIR": 10400, "HYDRO_PUMPED_STORAGE": 5000},
-    "eolien": {"WIND_ONSHORE": 26100}, "gaz": {"FOSSIL_GAS": 12300},
-    "fioul": {"FOSSIL_OIL": 2600}, "charbon": {"FOSSIL_HARD_COAL": 1800},
-    "biomasse": {"BIOMASS": 1400},
+    "nucleaire": {"NUCLEAR": 62990}, "solaire": {"SOLAR": 35604},
+    "hydraulique": {"HYDRO_RUN_OF_RIVER_AND_POUNDAGE": 11854,
+                    "HYDRO_WATER_RESERVOIR": 8820, "HYDRO_PUMPED_STORAGE": 5060},
+    "eolien": {"WIND_ONSHORE": 24838, "WIND_OFFSHORE": 2564},
+    "gaz": {"FOSSIL_GAS": 12553}, "fioul": {"FOSSIL_OIL": 2565},
+    "charbon": {"FOSSIL_HARD_COAL": 1811},
+    "biomasse": {"BIOMASS": 1586, "WASTE": 1102},
 }
 
 
@@ -138,10 +149,9 @@ def normaliser(nom):
 
 def trouver_site(sites, nom, filiere):
     n = normaliser(nom)
-    ok = [s for s in sites
-          if any(n == m or n.startswith(m + " ") for m in s["motifs"])]
-    meme = [s for s in ok if s["filiere"] == filiere]
-    return meme[0] if meme else None
+    ok = [(len(m), i) for i, s in enumerate(sites) if s["filiere"] == filiere
+          for m in s["motifs"] if n == m or n.startswith(m + " ")]
+    return sites[max(ok)[1]] if ok else None   # le nom le plus précis l'emporte
 
 
 def par_heure(valeurs):
@@ -220,45 +230,69 @@ def total_sans_doublon(lignes):
     return sum(max(c) for c in centrales.values())
 
 
-def capacites(lignes, maintenant):
-    """Capacité installée par type RTE, quelle que soit l'imbrication du JSON."""
-    trouve = {}
+def lire_registre():
+    """Lit le registre national. Renvoie (lignes agrégées, date du registre)."""
+    regions = ",".join(f'"{r}"' for r in REGIONS)
+    params = {"select": "filiere,technologie,combustible,sum(puismaxinstallee) as kw",
+              "group_by": "filiere,technologie,combustible", "limit": 1000,
+              "where": '(regime is null or regime="En service") and '
+                       f"(coderegion is null or coderegion in ({regions}))"}
+    entetes = {"Accept": "application/json"}
+    rep, _ = appel(f"{REGISTRE}/records?{urllib.parse.urlencode(params)}", entetes,
+                   nom="Registre national")
+    lignes = rep.get("results") or []
+    if len(lignes) < rep.get("total_count", 0):
+        raise ErreurRTE("Registre national : réponse incomplète")
+    print(f"  Registre national : {len(lignes)} catégories")
+    quand = ""
+    try:
+        fiche, _ = appel(REGISTRE, entetes, nom="Date du registre")
+        titre = ((fiche.get("metas") or {}).get("default") or {}).get("title") or ""
+        quand = (re.search(r"\d{2}/\d{2}/\d{4}", titre) or [""])[0]
+    except ErreurRTE as e:
+        print(f"  Attention : {e}")
+    return lignes, quand
 
-    def parcourir(o, typ, debut):
-        if isinstance(o, list):
-            for x in o:
-                parcourir(x, typ, debut)
-        elif isinstance(o, dict):
-            t2 = o.get("production_type") or o.get("type") or typ
-            d2 = o.get("start_date") or debut
-            for k in ("value", "installed_capacity"):
-                if isinstance(o.get(k), (int, float)) and t2 in FILIERE:
-                    d = date(d2) or datetime(2000, 1, 1, tzinfo=timezone.utc)
-                    if d <= maintenant and (t2 not in trouve or d >= trouve[t2][0]):
-                        trouve[t2] = (d, float(o[k]))
-            for v in o.values():
-                if isinstance(v, (list, dict)):
-                    parcourir(v, t2, d2)
 
-    parcourir(lignes, None, None)
-    recu = defaultdict(dict)
-    for t, (_, mw) in trouve.items():
-        recu[FILIERE[t]][t] = mw
+def type_du_registre(l):
+    """Catégorie du registre -> type de production RTE (None si non affiché)."""
+    f, t, c = (l.get(k) or "" for k in ("filiere", "technologie", "combustible"))
+    if f == "Hydraulique":
+        return {"Lac": "HYDRO_WATER_RESERVOIR", "Pompage turbinage": "HYDRO_PUMPED_STORAGE"
+                }.get(t, "HYDRO_RUN_OF_RIVER_AND_POUNDAGE")
+    if f == "Energies Marines":
+        return "HYDRO_RUN_OF_RIVER_AND_POUNDAGE"
+    if f == "Eolien":
+        return "WIND_OFFSHORE" if t.startswith("En mer") else "WIND_ONSHORE"
+    if f == "Bioénergies":
+        return "WASTE" if c.startswith("Déchets") else "BIOMASS"
+    if f == "Thermique non renouvelable":
+        return {"Gaz": "FOSSIL_GAS", "Fioul": "FOSSIL_OIL", "Charbon": "FOSSIL_HARD_COAL"}.get(c)
+    return {"Nucléaire": "NUCLEAR", "Solaire": "SOLAR"}.get(f)
+
+
+def capacites(lignes):
+    """Capacité installée (MW) par filière et par type, d'après le registre."""
+    recu = defaultdict(lambda: defaultdict(float))
+    for l in lignes:
+        t = type_du_registre(l)
+        if t and l.get("kw"):
+            recu[FILIERE[t]][t] += l["kw"] / 1000
     resultat, secours = {}, []
     for f, ref in SECOURS.items():
         attendu, lu = sum(ref.values()), sum(recu[f].values())
-        if 0.4 * attendu <= lu <= 2.5 * attendu:
-            resultat[f] = recu[f]
+        if lu >= 0.5 * attendu and set(recu[f]) >= set(ref):
+            resultat[f] = dict(recu[f])
         else:
             resultat[f] = ref
             secours.append(f)
-    if secours:
-        print("  Capacités de secours utilisées pour :", ", ".join(secours))
+        print(f"  Capacité {f} : {sum(resultat[f].values()) / 1000:.1f} GW"
+              + (" (secours)" if f in secours else ""))
     return resultat, secours
 
 
 def capacites_centrales(lignes, sites, maintenant):
-    """Capacité par centrale d'après RTE. {nom du site: MW}"""
+    """Capacité par centrale d'après RTE : {nom du site: MW}, {site: type}, non placées."""
     unites = {}
     for l in lignes:
         base = {**l, **(l.get("production_unit") or {})}
@@ -277,11 +311,14 @@ def capacites_centrales(lignes, sites, maintenant):
             cle = r.get("code_eic") or r.get("eic_code") or nom
             if cle not in unites or debut >= unites[cle][0]:
                 unites[cle] = (debut, nom, r.get("type") or r.get("production_type"), mw)
-    total = defaultdict(float)
+    total, typ_site, hors = defaultdict(float), {}, []
     for _, nom, typ, mw in unites.values():
         s = trouver_site(sites, nom, FILIERE.get(typ))
         if s:
             total[s["nom"]] += mw
+            typ_site[s["nom"]] = typ
+        elif normaliser(nom) not in IGNORES:
+            hors.append({"nom": nom, "filiere": FILIERE.get(typ, "autre"), "production": None})
     resultat = {}
     for s in sites:
         mw = total.get(s["nom"], 0)
@@ -293,8 +330,16 @@ def capacites_centrales(lignes, sites, maintenant):
         resultat[s["nom"]] = mw
         if abs(mw - s["mw"]) > 0.05 * s["mw"]:
             print(f"  Capacité RTE retenue pour {s['nom']} : {mw:.0f} MW (liste : {s['mw']} MW)")
-    print(f"  Capacités par centrale lues chez RTE : {len(resultat)} sur {len(sites)}")
-    return resultat
+    print(f"  Capacités lues chez RTE : {len(unites)} unités, {len(resultat)} centrales placées, "
+          f"{len(hors)} unités non placées")
+    return resultat, typ_site, hors
+
+
+def repartir_sans_production(cap, indispo):
+    """RTE ne publie pas la production de cette centrale : on ne l'invente pas."""
+    indispo = min(max(indispo, 0), cap)
+    return {"capacite": round(cap), "production": None, "utilisable": 0, "meteo": 0,
+            "indisponible": round(indispo), "inconnu": round(cap - indispo)}
 
 
 def repartir(cap, prod, indispo, meteo):
@@ -308,7 +353,8 @@ def repartir(cap, prod, indispo, meteo):
     return {k: round(v) for k, v in r.items()}
 
 
-def construire(types_brut, unites_brut, messages_de, cap_brut, cap_unites, sites, maintenant):
+def construire(types_brut, unites_brut, messages_de, registre, date_registre, cap_unites,
+               sites, maintenant):
     types = defaultdict(dict)
     for s in types_brut:
         types[s["production_type"]].update(par_heure(s["values"]))
@@ -320,39 +366,37 @@ def construire(types_brut, unites_brut, messages_de, cap_brut, cap_unites, sites
         e["valeurs"].update(par_heure(s["values"]))
     t = choisir_heure(types, unites, maintenant)
     pannes = indisponibilites(messages_de(t), t)
-    cap, secours = capacites(cap_brut, maintenant)
+    cap, secours = capacites(registre)
 
     # --- par filière
     filieres = {}
     for f, sous in cap.items():
-        tous = set(sous) | {k for k, v in FILIERE.items() if v == f}
-        parts = []
-        for k in tous:
-            c = sous.get(k, 0)
+        def produit(k):
             p = types.get(k, {}).get(t, 0)
-            i = total_sans_doublon([l for l in pannes if l["type_rte"] == k])
-            if k not in sous and f in secours:   # capacité connue seulement en total
-                continue
-            parts.append(repartir(c, p, i, k in METEO))
-        if f in secours and f != "hydraulique":
-            ks = [k for k, v in FILIERE.items() if v == f]
-            parts = [repartir(sum(sous.values()),
-                              sum(max(types.get(k, {}).get(t, 0), 0) for k in ks),
-                              total_sans_doublon([l for l in pannes if l["type_rte"] in ks]),
-                              ks[0] in METEO)]
+            if k == "HYDRO_RUN_OF_RIVER_AND_POUNDAGE":   # le registre y inclut le marémoteur
+                p += max(types.get("MARINE", {}).get(t, 0), 0)
+            return p
+
+        parts = [repartir(c, produit(k),
+                          total_sans_doublon([l for l in pannes if l["type_rte"] == k]),
+                          k in METEO)
+                 for k, c in sous.items()]
         filieres[f] = {k: sum(p[k] for p in parts) for k in
                        ("capacite", "production", "utilisable", "meteo", "indisponible")}
 
     # --- par centrale
-    cap_sites = capacites_centrales(cap_unites, sites, maintenant)
-    prod, lignes, typ, vus, hors = defaultdict(float), defaultdict(list), {}, set(), []
+    cap_sites, typ_cap, hors_cap = capacites_centrales(cap_unites, sites, maintenant)
+    prod, lignes, typ = defaultdict(float), defaultdict(list), dict(typ_cap)
+    vus, hors = set(cap_sites), {}
     for u in unites.values():
         if t not in u["valeurs"]:
             continue
         s = trouver_site(sites, u["nom"], FILIERE.get(u["type"]))
         if s is None:
-            hors.append({"nom": u["nom"], "filiere": FILIERE.get(u["type"], "autre"),
-                         "production": round(u["valeurs"][t])})
+            if normaliser(u["nom"]) not in IGNORES:
+                hors[normaliser(u["nom"])] = {
+                    "nom": u["nom"], "filiere": FILIERE.get(u["type"], "autre"),
+                    "production": round(u["valeurs"][t])}
             continue
         vus.add(s["nom"])
         typ[s["nom"]] = u["type"]
@@ -363,21 +407,32 @@ def construire(types_brut, unites_brut, messages_de, cap_brut, cap_unites, sites
             vus.add(s["nom"])
             typ.setdefault(s["nom"], l["type_rte"])
             lignes[s["nom"]].append(l)
+        else:
+            hors.setdefault(normaliser(l["unite"]), {
+                "nom": l["unite"], "filiere": FILIERE.get(l["type_rte"], "autre"),
+                "production": None})
+    for h in hors_cap:
+        hors.setdefault(normaliser(h["nom"]), h)
     carte = []
     for s in sites:
         n = s["nom"]
         if n not in vus:
             continue
         ls = sorted(lignes[n], key=lambda l: -l["mw"])
-        carte.append({"nom": n, "filiere": s["filiere"], "lat": s["lat"], "lon": s["lon"],
+        carte.append({"nom": n, "filiere": s["filiere"], "zone": s.get("zone"), "lat": s["lat"], "lon": s["lon"],
                       "capacite_rte": n in cap_sites,
-                      **repartir(cap_sites.get(n, s["mw"]), prod[n], total_sans_doublon(ls), typ[n] in METEO),
+                      "charge": round(-prod[n]) if s["filiere"] == "stockage"
+                      and prod.get(n, 0) < -1 else 0,
+                      **(repartir(cap_sites.get(n, s["mw"]), prod[n], total_sans_doublon(ls),
+                                  typ[n] in METEO) if n in prod else
+                         repartir_sans_production(cap_sites.get(n, s["mw"]),
+                                                  total_sans_doublon(ls))),
                       "arrets": [{k: l[k] for k in ("unite", "mw", "programme", "cause",
                                                     "debut", "fin")} for l in ls]})
     return {
         "heure": t.astimezone(PARIS).isoformat(), "calcule": maintenant.isoformat(),
-        "capacites_secours": secours, "filieres": filieres, "sites": carte,
-        "hors_carte": sorted(hors, key=lambda h: -h["production"]),
+        "capacites_secours": secours, "date_registre": date_registre, "filieres": filieres, "sites": carte,
+        "hors_carte": sorted(hors.values(), key=lambda h: h["nom"]),
     }
 
 
@@ -391,13 +446,16 @@ def main():
     token = obtenir_token()
     types = lire(token, "actual_generation/v1/actual_generations_per_production_type", jours)
     unites = lire(token, "actual_generation/v1/actual_generations_per_unit", jours)
-    capa = []
-    for ressource in ("capacities_per_production_type", "capacities_per_production_unit"):
-        try:
-            capa.append(lire(token, f"generation_installed_capacities/v1/{ressource}"))
-        except ErreurRTE as e:
-            print(f"  Attention : {e}")
-            capa.append([])
+    try:
+        cap = lire(token, "generation_installed_capacities/v1/capacities_per_production_unit")
+    except ErreurRTE as e:
+        print(f"  Attention : {e}")
+        cap = []
+    try:
+        registre, date_registre = lire_registre()
+    except ErreurRTE as e:
+        print(f"  Attention : {e}")
+        registre, date_registre = [], ""
 
     def messages_de(t):
         z = "%Y-%m-%dT%H:%M:%SZ"
@@ -406,7 +464,7 @@ def main():
                      "end_date": (t + timedelta(hours=1)).strftime(z), "last_version": "true"})
 
     sites = json.loads((ICI / "sites.json").read_text(encoding="utf-8"))
-    res = construire(types, unites, messages_de, *capa, sites, maintenant)
+    res = construire(types, unites, messages_de, registre, date_registre, cap, sites, maintenant)
     sortie = ICI / "site"
     sortie.mkdir(exist_ok=True)
     (sortie / "data.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
@@ -415,7 +473,7 @@ def main():
     print(f"Terminé : heure {res['heure']}, {len(res['sites'])} centrales sur la carte, "
           f"{len(res['hors_carte'])} unités non placées")
     for h in res["hors_carte"][:40]:
-        print(f"  non placée : {h['nom']} ({h['filiere']}, {h['production']} MW)")
+        print(f"  non placée : {h['nom']} ({h['filiere']})")
 
 
 if __name__ == "__main__":
