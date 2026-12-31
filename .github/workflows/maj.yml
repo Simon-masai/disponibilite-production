@@ -1,0 +1,52 @@
+name: Mise à jour de la page
+
+on:
+  schedule:
+    - cron: "17 * * * *"   # toutes les heures, à la 17e minute
+  workflow_dispatch:        # bouton "Run workflow"
+
+permissions:
+  contents: write           # pour le signe de vie mensuel
+  pages: write
+  id-token: write
+
+concurrency:
+  group: page
+  cancel-in-progress: false
+
+jobs:
+  maj:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploiement.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Interroger RTE et préparer la page
+        env:
+          RTE_CLIENT_ID: ${{ secrets.RTE_CLIENT_ID }}
+          RTE_CLIENT_SECRET: ${{ secrets.RTE_CLIENT_SECRET }}
+        run: python3 maj.py
+
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploiement
+        uses: actions/deploy-pages@v5
+
+      # GitHub suspend les tâches planifiées d'un dépôt public sans activité
+      # depuis 60 jours : un petit commit tous les 30 jours l'évite.
+      - name: Signe de vie mensuel
+        run: |
+          dernier=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - dernier )) -gt 2592000 ]; then
+            date -u > signe-de-vie.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signe-de-vie.txt
+            git commit -m "Signe de vie mensuel"
+            git push
+          fi
