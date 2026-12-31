@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 BASE = os.environ.get("RTE_BASE_URL", "https://digital.iservices.rte-france.com")
 PARIS = ZoneInfo("Europe/Paris")
 ICI = Path(__file__).resolve().parent
+VERSION_ETAT = 1
 ATTENTES = [15, 30, 60]  # secondes entre deux tentatives
 
 # type RTE -> filière affichée
@@ -50,13 +51,18 @@ REGIONS = ("11", "24", "27", "28", "32", "44", "52", "53", "75", "76", "84", "93
 # Valeurs de secours (MW) si le registre ne répond pas : registre au 30/09/2026.
 SECOURS = {
     "nucleaire": {"NUCLEAR": 62990}, "solaire": {"SOLAR": 35604},
-    "hydraulique": {"HYDRO_RUN_OF_RIVER_AND_POUNDAGE": 11854,
-                    "HYDRO_WATER_RESERVOIR": 8820, "HYDRO_PUMPED_STORAGE": 5060},
     "eolien": {"WIND_ONSHORE": 24838, "WIND_OFFSHORE": 2564},
     "gaz": {"FOSSIL_GAS": 12553}, "fioul": {"FOSSIL_OIL": 2565},
     "charbon": {"FOSSIL_HARD_COAL": 1811},
     "biomasse": {"BIOMASS": 1586, "WASTE": 1102},
 }
+
+# Capacités hydrauliques (MW) utilisées par la carte RTE, relevées le 31/12/2026.
+# Valeurs fixes, à revoir environ une fois par an.
+HYDRO_RTE = {"HYDRO_RUN_OF_RIVER_AND_POUNDAGE": 11446, "MARINE": 243,
+             "HYDRO_WATER_RESERVOIR": 9580, "HYDRO_PUMPED_STORAGE": 5049}
+STOCKAGE_EAU = ("HYDRO_WATER_RESERVOIR", "HYDRO_PUMPED_STORAGE")
+SEUIL_POMPAGE = 10  # MW : en dessous, simple consommation propre de la centrale
 
 
 class ErreurRTE(Exception):
@@ -166,8 +172,21 @@ def par_heure(valeurs):
 
 
 # ------------------------------------------------------------------ calculs
-def choisir_heure(types, unites, maintenant):
-    """Dernière heure terminée pour laquelle les deux jeux de données sont complets."""
+def lire_production(token, maintenant):
+    """Production de la dernière heure complète : {heure, types, unites}, ou None."""
+    minuit = maintenant.astimezone(PARIS).replace(hour=0, minute=0, second=0, microsecond=0)
+    # de hier 0 h à demain 0 h : RTE exige des journées entières
+    jours = {"start_date": (minuit - timedelta(days=1)).isoformat(),
+             "end_date": (minuit + timedelta(days=1)).isoformat()}
+    types, unites = defaultdict(dict), {}
+    for s in lire(token, "actual_generation/v1/actual_generations_per_production_type", jours):
+        types[s["production_type"]].update(par_heure(s["values"]))
+    for s in lire(token, "actual_generation/v1/actual_generations_per_unit", jours):
+        u = s["unit"]
+        e = unites.setdefault(u["eic_code"], {"nom": u["name"],
+                              "type": u.get("production_type") or "OTHER", "valeurs": {}})
+        e["valeurs"].update(par_heure(s["values"]))
+    # L'heure n'est retenue que si les deux flux sont complets.
     nt, nu = defaultdict(int), defaultdict(int)
     for v in types.values():
         for h in v:
@@ -176,52 +195,68 @@ def choisir_heure(types, unites, maintenant):
         for h in u["valeurs"]:
             nu[h] += 1
     if not nt or not nu:
-        raise ErreurRTE("Aucune donnée de production reçue.")
-    seuil_t, seuil_u = max(nt.values()) * 0.8, max(nu.values()) * 0.8
+        return None
     bonnes = [h for h in nt
               if h + timedelta(hours=1) <= maintenant and h in types.get("NUCLEAR", {})
-              and nt[h] >= seuil_t and nu[h] >= seuil_u]
+              and nt[h] >= 0.9 * max(nt.values()) and nu[h] >= 0.95 * max(nu.values())]
     if not bonnes:
-        raise ErreurRTE("Aucune heure complète dans les données de production.")
-    return max(bonnes)
+        return None
+    t = max(bonnes)
+    return {"heure": t.isoformat(), "types": {k: v[t] for k, v in types.items() if t in v},
+            "unites": [{"nom": u["nom"], "type": u["type"], "mw": u["valeurs"][t]}
+                       for u in unites.values() if t in u["valeurs"]]}
 
 
 def indisponibilites(messages, t):
-    """Une ligne par moyen de production : MW indisponibles à l'instant t."""
-    actifs = {}
+    """Une ligne par moyen de production, avec la puissance d'arrêt moyenne sur l'heure :
+    moyenne = MW indisponibles x minutes d'arrêt dans l'heure / 60."""
+    t1 = t + timedelta(hours=1)
+    unites = {}
     for m in messages:
         if (m.get("event_status") or m.get("status")) == "DISMISSED":
             continue
-        mw = 0
-        for v in m.get("values") or []:
-            d, f = date(v.get("start_date")), date(v.get("end_date"))
-            if d and d <= t and (f is None or f > t):
-                mw = max(mw, v.get("unavailable_capacity") or 0)
-        if mw <= 0:
-            continue
         cap = m.get("affected_asset_or_unit_installed_capacity")
-        ligne = {
-            "unite": m.get("affected_asset_or_unit_name") or "?",
-            "eic": m.get("affected_asset_or_unit_eic_code") or "",
-            "niveau": m.get("affected_asset_or_unit_type") or "",
-            "type_rte": m.get("fuel_type") or "OTHER",
-            "mw": min(mw, cap) if cap else mw, "capacite": cap,
+        morceaux = []
+        for v in m.get("values") or []:
+            d, f, mw = date(v.get("start_date")), date(v.get("end_date")), v.get("unavailable_capacity") or 0
+            if not d or mw <= 0:
+                continue
+            d, f = max(d, t), min(f or t1, t1)
+            if d < f:
+                morceaux.append((d, f, min(mw, cap) if cap else mw))
+        if not morceaux:
+            continue
+        cle = (m.get("affected_asset_or_unit_eic_code") or "",
+               m.get("affected_asset_or_unit_type") or "",
+               m.get("affected_asset_or_unit_name") or "?")
+        u = unites.setdefault(cle, {"morceaux": [], "messages": []})
+        u["morceaux"] += morceaux
+        u["messages"].append((max(x[2] for x in morceaux), m))
+    lignes = []
+    for (eic, niveau, nom), u in unites.items():
+        # plusieurs messages au même moment sur la même unité : on garde le plus
+        # pénalisant, sans les additionner
+        bornes = sorted({x for d, f, _ in u["morceaux"] for x in (d, f)})
+        energie = secondes = 0
+        for d, f in zip(bornes, bornes[1:]):
+            mw = max((x[2] for x in u["morceaux"] if x[0] <= d and x[1] >= f), default=0)
+            energie += mw * (f - d).total_seconds()
+            secondes += (f - d).total_seconds() if mw else 0
+        mw, m = max(u["messages"], key=lambda x: x[0])
+        lignes.append({
+            "unite": nom, "eic": eic, "niveau": niveau, "type_rte": m.get("fuel_type") or "OTHER",
+            "mw": round(mw), "moyenne": energie / 3600, "minutes": round(secondes / 60),
             "programme": str(m.get("unavailability_type", "")).startswith("PLANNED"),
-            "cause": m.get("reason") or "",
-            "debut": m.get("start_date"), "fin": m.get("end_date"),
-        }
-        cle = (ligne["eic"], ligne["niveau"], ligne["unite"])
-        # deux messages sur la même unité : on garde le plus pénalisant, sans additionner
-        if cle not in actifs or ligne["mw"] > actifs[cle]["mw"]:
-            actifs[cle] = ligne
-    return list(actifs.values())
+            "cause": m.get("reason") or "", "debut": m.get("start_date"), "fin": m.get("end_date"),
+        })
+    return lignes
 
 
 def total_sans_doublon(lignes):
-    """Somme des MW sans compter deux fois une centrale et ses groupes."""
+    """Somme des MW moyens sans compter deux fois une centrale et ses groupes."""
     par_nom = defaultdict(lambda: defaultdict(float))
     for l in lignes:
-        par_nom[normaliser(l["unite"])][l["niveau"]] += l["mw"]
+        par_nom[normaliser(l["unite"])][l["niveau"]] += l["moyenne"]
     noms = {n: max(v.values()) for n, v in par_nom.items()}
     centrales = defaultdict(lambda: [0.0, 0.0])
     for n, mw in noms.items():
@@ -288,6 +323,8 @@ def capacites(lignes):
             secours.append(f)
         print(f"  Capacité {f} : {sum(resultat[f].values()) / 1000:.1f} GW"
               + (" (secours)" if f in secours else ""))
+    resultat["hydraulique"] = HYDRO_RTE
+    print(f"  Capacité hydraulique : {sum(HYDRO_RTE.values()) / 1000:.1f} GW (carte RTE)")
     return resultat, secours
 
 
@@ -342,65 +379,83 @@ def repartir_sans_production(cap, indispo):
             "indisponible": round(indispo), "inconnu": round(cap - indispo)}
 
 
+def repartir_step(cap, prod, indispo):
+    """STEP : la puissance qui pompe ne peut pas produire en même temps."""
+    r = repartir(cap, prod, indispo, False)
+    pompe = min(round(-prod), r["utilisable"]) if prod < -SEUIL_POMPAGE else 0
+    return {**r, "utilisable": r["utilisable"] - pompe, "meteo": pompe}
+
+
+def repartir_hydraulique(prods, indispos):
+    """Formule déduite des données de la carte RTE (vérifiée à 10 h et 11 h le 31/12/2026) :
+    utilisable = lacs et STEP - arrêts - production - pompage ; non utilisable = le reste."""
+    pompage = max(-prods.get("HYDRO_PUMPED_STORAGE", 0), 0)
+    prod = {k: max(prods.get(k, 0), 0) for k in HYDRO_RTE}
+    cap, ind = sum(HYDRO_RTE.values()), sum(indispos.values())
+    utilisable = max(sum(HYDRO_RTE[k] - indispos.get(k, 0) - prod[k] for k in STOCKAGE_EAU)
+                     - pompage, 0)
+    r = {"capacite": cap, "production": sum(prod.values()), "utilisable": utilisable,
+         "meteo": max(cap - sum(prod.values()) - ind - utilisable, 0),
+         "indisponible": ind, "pompage": pompage}
+    return {k: round(v) for k, v in r.items()}
+
+
 def repartir(cap, prod, indispo, meteo):
     """Découpe une capacité en quatre parts dont la somme vaut la capacité."""
-    prod = max(prod, 0)
-    cap = max(cap, prod)
-    indispo = min(max(indispo, 0), cap - prod)
-    reste = cap - prod - indispo
+    prod = max(prod, 0)   # peut dépasser un peu la capacité officielle, qui reste affichée
+    indispo = min(max(indispo, 0), max(cap - prod, 0))
+    reste = max(cap - prod - indispo, 0)
     r = {"capacite": cap, "production": prod, "utilisable": 0 if meteo else reste,
          "meteo": reste if meteo else 0, "indisponible": indispo}
     return {k: round(v) for k, v in r.items()}
 
 
-def construire(types_brut, unites_brut, messages_de, registre, date_registre, cap_unites,
-               sites, maintenant):
-    types = defaultdict(dict)
-    for s in types_brut:
-        types[s["production_type"]].update(par_heure(s["values"]))
-    unites = {}
-    for s in unites_brut:
-        u = s["unit"]
-        e = unites.setdefault(u["eic_code"], {"nom": u["name"],
-                              "type": u.get("production_type") or "OTHER", "valeurs": {}})
-        e["valeurs"].update(par_heure(s["values"]))
-    t = choisir_heure(types, unites, maintenant)
-    pannes = indisponibilites(messages_de(t), t)
+def construire(production, messages, registre, date_registre, cap_unites, sites, maintenant):
+    t = date(production["heure"])
+    types, unites = production["types"], production["unites"]
+    pannes = indisponibilites(messages, t)
     cap, secours = capacites(registre)
 
     # --- par filière
     filieres = {}
     for f, sous in cap.items():
-        def produit(k):
-            p = types.get(k, {}).get(t, 0)
-            if k == "HYDRO_RUN_OF_RIVER_AND_POUNDAGE":   # le registre y inclut le marémoteur
-                p += max(types.get("MARINE", {}).get(t, 0), 0)
-            return p
-
-        parts = [repartir(c, produit(k),
+        if f == "hydraulique":
+            filieres[f] = repartir_hydraulique(
+                {k: types.get(k, 0) for k in sous},
+                {k: total_sans_doublon([l for l in pannes if l["type_rte"] == k]) for k in sous})
+            continue
+        parts = [repartir(c, types.get(k, 0),
                           total_sans_doublon([l for l in pannes if l["type_rte"] == k]),
                           k in METEO)
                  for k, c in sous.items()]
         filieres[f] = {k: sum(p[k] for p in parts) for k in
                        ("capacite", "production", "utilisable", "meteo", "indisponible")}
 
+    # --- total national, comme RTE : production nette du pompage, déchets compris
+    national = {"capacite": sum(f["capacite"] for f in filieres.values()),
+                "production": round(sum(v for k, v in types.items()
+                                        if FILIERE.get(k, "stockage") != "stockage"))}
+    for k in ("utilisable", "indisponible"):
+        national[k] = sum(f[k] for f in filieres.values())
+    national["meteo"] = max(national["capacite"] - national["production"]
+                            - national["utilisable"] - national["indisponible"], 0)
+    print("  Total national : " + ", ".join(f"{k} {v / 1000:.1f} GW" for k, v in national.items()))
+
     # --- par centrale
     cap_sites, typ_cap, hors_cap = capacites_centrales(cap_unites, sites, maintenant)
     prod, lignes, typ = defaultdict(float), defaultdict(list), dict(typ_cap)
     vus, hors = set(cap_sites), {}
-    for u in unites.values():
-        if t not in u["valeurs"]:
-            continue
+    for u in unites:
         s = trouver_site(sites, u["nom"], FILIERE.get(u["type"]))
         if s is None:
             if normaliser(u["nom"]) not in IGNORES:
                 hors[normaliser(u["nom"])] = {
                     "nom": u["nom"], "filiere": FILIERE.get(u["type"], "autre"),
-                    "production": round(u["valeurs"][t])}
+                    "production": round(u["mw"])}
             continue
         vus.add(s["nom"])
         typ[s["nom"]] = u["type"]
-        prod[s["nom"]] += u["valeurs"][t]
+        prod[s["nom"]] += u["mw"]
     for l in pannes:
         s = trouver_site(sites, l["unite"], FILIERE.get(l["type_rte"]))
         if s:
@@ -418,60 +473,116 @@ def construire(types_brut, unites_brut, messages_de, registre, date_registre, ca
         n = s["nom"]
         if n not in vus:
             continue
-        ls = sorted(lignes[n], key=lambda l: -l["mw"])
+        ls = sorted(lignes[n], key=lambda l: -l["moyenne"])
+        step = typ[n] == "HYDRO_PUMPED_STORAGE"
+        capa, arret = cap_sites.get(n, s["mw"]), total_sans_doublon(ls)
+        if n not in prod:
+            parts = repartir_sans_production(capa, arret)
+        elif step:
+            parts = repartir_step(capa, prod[n], arret)
+        else:
+            parts = repartir(capa, prod[n], arret, typ[n] in METEO)
         carte.append({"nom": n, "filiere": s["filiere"], "zone": s.get("zone"), "lat": s["lat"], "lon": s["lon"],
                       "capacite_rte": n in cap_sites,
-                      "charge": round(-prod[n]) if s["filiere"] == "stockage"
-                      and prod.get(n, 0) < -1 else 0,
-                      **(repartir(cap_sites.get(n, s["mw"]), prod[n], total_sans_doublon(ls),
-                                  typ[n] in METEO) if n in prod else
-                         repartir_sans_production(cap_sites.get(n, s["mw"]),
-                                                  total_sans_doublon(ls))),
-                      "arrets": [{k: l[k] for k in ("unite", "mw", "programme", "cause",
-                                                    "debut", "fin")} for l in ls]})
+                      "charge": round(-prod[n]) if (step and prod.get(n, 0) < -SEUIL_POMPAGE)
+                      or (s["filiere"] == "stockage" and prod.get(n, 0) < -1) else 0,
+                      **parts,
+                      "arrets": [{**{k: l[k] for k in ("unite", "mw", "minutes", "programme",
+                                                       "cause", "debut", "fin")},
+                                  "moyenne": round(l["moyenne"])} for l in ls]})
     return {
         "heure": t.astimezone(PARIS).isoformat(), "calcule": maintenant.isoformat(),
-        "capacites_secours": secours, "date_registre": date_registre, "filieres": filieres, "sites": carte,
+        "capacites_secours": secours, "date_registre": date_registre, "national": national, "filieres": filieres,
+        "sites": carte,
         "hors_carte": sorted(hors.values(), key=lambda h: h["nom"]),
     }
 
 
+def lire_etat():
+    """Relit ce que le lancement précédent a publié, pour ne pas tout redemander à RTE."""
+    url = os.environ.get("ETAT_URL")
+    if not url and "/" in os.environ.get("GITHUB_REPOSITORY", ""):
+        compte, depot = os.environ["GITHUB_REPOSITORY"].split("/", 1)
+        url = f"https://{compte.lower()}.github.io/{depot}/etat.json"
+    if not url:
+        return {}
+    try:
+        with urllib.request.urlopen(f"{url}?t={int(time.time())}", timeout=30) as r:
+            etat = json.loads(r.read().decode("utf-8"))
+        return etat if etat.get("version") == VERSION_ETAT else {}
+    except (OSError, ValueError):
+        print("  Pas d'état précédent : tout est relu")
+        return {}
+
+
 def main():
     maintenant = datetime.now(timezone.utc)
-    minuit = maintenant.astimezone(PARIS).replace(hour=0, minute=0, second=0, microsecond=0)
-    # de hier 0 h à demain 0 h : RTE exige des journées entières
-    jours = {"start_date": (minuit - timedelta(days=1)).isoformat(),
-             "end_date": (minuit + timedelta(days=1)).isoformat()}
+    derniere = maintenant.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    jour = maintenant.astimezone(PARIS).date().isoformat()
+    etat = lire_etat()
     print("Connexion à RTE")
     token = obtenir_token()
-    types = lire(token, "actual_generation/v1/actual_generations_per_production_type", jours)
-    unites = lire(token, "actual_generation/v1/actual_generations_per_unit", jours)
-    try:
-        cap = lire(token, "generation_installed_capacities/v1/capacities_per_production_unit")
-    except ErreurRTE as e:
-        print(f"  Attention : {e}")
-        cap = []
-    try:
-        registre, date_registre = lire_registre()
-    except ErreurRTE as e:
-        print(f"  Attention : {e}")
-        registre, date_registre = [], ""
 
-    def messages_de(t):
-        z = "%Y-%m-%dT%H:%M:%SZ"
-        return lire(token, "unavailability_additional_information/v7/generation_unavailabilities",
+    # --- production : relue seulement tant que la dernière heure n'est pas arrivée
+    production = etat.get("production")
+    if production and date(production["heure"]) >= derniere:
+        print("  Production : heure déjà reçue, pas de nouvel appel")
+    else:
+        try:
+            nouvelle = lire_production(token, maintenant)
+        except ErreurRTE as e:
+            if not production:
+                raise
+            print(f"  Attention : {e}")
+            nouvelle = None
+        if nouvelle and (not production or date(nouvelle["heure"]) > date(production["heure"])):
+            production = nouvelle
+        if not production:
+            raise ErreurRTE("Aucune heure complète dans les données de production.")
+        if date(production["heure"]) < derniere:
+            print("  Production : dernière heure pas encore publiée par RTE, "
+                  "la période précédente est conservée")
+
+    # --- capacités : une fois par jour
+    capa = etat.get("capacites") or {}
+    if capa.get("jour") == jour and capa.get("centrales") and capa.get("registre"):
+        print("  Capacités : déjà lues aujourd'hui")
+    else:
+        capa = {"jour": jour, "centrales": capa.get("centrales") or [],
+                "registre": capa.get("registre") or [], "date_registre": capa.get("date_registre", "")}
+        try:
+            capa["centrales"] = lire(
+                token, "generation_installed_capacities/v1/capacities_per_production_unit")
+        except ErreurRTE as e:
+            print(f"  Attention : {e}")
+        try:
+            capa["registre"], capa["date_registre"] = lire_registre()
+        except ErreurRTE as e:
+            print(f"  Attention : {e}")
+
+    # --- arrêts : à chaque lancement, pour la période affichée
+    t, z = date(production["heure"]), "%Y-%m-%dT%H:%M:%SZ"
+    messages = lire(token, "unavailability_additional_information/v7/generation_unavailabilities",
                     {"date_type": "EVENT_DATE", "start_date": t.strftime(z),
                      "end_date": (t + timedelta(hours=1)).strftime(z), "last_version": "true"})
 
     sites = json.loads((ICI / "sites.json").read_text(encoding="utf-8"))
-    res = construire(types, unites, messages_de, registre, date_registre, cap, sites, maintenant)
+    res = construire(production, messages, capa["registre"], capa["date_registre"],
+                     capa["centrales"], sites, maintenant)
     sortie = ICI / "site"
     sortie.mkdir(exist_ok=True)
     (sortie / "data.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    (sortie / "etat.json").write_text(json.dumps(
+        {"version": VERSION_ETAT, "production": production, "capacites": capa},
+        ensure_ascii=False), encoding="utf-8")
     (sortie / "index.html").write_text((ICI / "index.html").read_text(encoding="utf-8"),
                                        encoding="utf-8")
-    print(f"Terminé : heure {res['heure']}, {len(res['sites'])} centrales sur la carte, "
-          f"{len(res['hors_carte'])} unités non placées")
+    h = date(res["heure"]).astimezone(PARIS)
+    print(f"Terminé : période {h:%d/%m/%Y} {h:%H} h - {(h + timedelta(hours=1)):%H} h, "
+          f"{len(res['sites'])} centrales sur la carte, {len(res['hors_carte'])} unités non placées")
+    for l in [a for s in res["sites"] for a in s["arrets"] if a["minutes"] < 60]:
+        print(f"  arrêt partiel : {l['unite']}, {l['mw']} MW pendant {l['minutes']} min "
+              f"= {l['moyenne']} MW en moyenne")
     for h in res["hors_carte"][:40]:
         print(f"  non placée : {h['nom']} ({h['filiere']})")
 
